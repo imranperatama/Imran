@@ -196,6 +196,30 @@ jobs:
           unzip -tq BugHunter_Academy_Release.zip
           echo "Static site and portable ZIP are ready."
 
+      - name: Prepare Android WebView app source
+        env:
+          PROJECT_DIR: ${{ steps.locate.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d "$PROJECT_DIR/android"
+          rm -rf android-build-source
+          mkdir -p android-build-source/app/src/main/assets/www
+          cp -R "$PROJECT_DIR/android/." android-build-source/
+          cp "$PROJECT_DIR/index.html" android-build-source/app/src/main/assets/www/index.html
+          cp -R "$PROJECT_DIR/assets" android-build-source/app/src/main/assets/www/assets
+          test -s android-build-source/app/src/main/assets/www/index.html
+          test -s android-build-source/app/src/main/assets/www/assets/office-scene.webp
+          echo "Android WebView source prepared with offline website assets."
+
+      - name: Upload Android build source
+        uses: actions/upload-artifact@v4
+        with:
+          name: BugHunter-Academy-Android-Source
+          path: android-build-source/
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Upload GitHub Pages artifact
         uses: actions/upload-pages-artifact@v4
         with:
@@ -274,3 +298,53 @@ jobs:
         if: steps.pages-check.outputs.ready == 'true'
         id: deployment
         uses: actions/deploy-pages@v4
+
+
+  android-apk:
+    name: Build installable Android APK
+    runs-on: ubuntu-latest
+    needs: build
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Download Android app source
+        uses: actions/download-artifact@v4
+        with:
+          name: BugHunter-Academy-Android-Source
+          path: android-build-source
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build debug APK
+        working-directory: android-build-source
+        run: gradle --no-daemon --stacktrace assembleDebug
+
+      - name: Verify APK output
+        run: |
+          set -euo pipefail
+          APK="android-build-source/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          mkdir -p apk-output
+          cp "$APK" apk-output/BugHunter-Academy-Android-debug.apk
+          sha256sum apk-output/BugHunter-Academy-Android-debug.apk | tee apk-output/SHA256SUMS.txt
+
+      - name: Upload installable Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: BugHunter-Academy-Android-APK
+          path: apk-output/*
+          if-no-files-found: error
+          retention-days: 30
