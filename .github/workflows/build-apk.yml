@@ -1,70 +1,276 @@
-name: Android Build APK
+name: BugHunter Academy - Validate, Package and Deploy
 
 on:
   push:
-    branches: [ "main", "master" ]
-  pull_request:
-    branches: [ "main", "master" ]
+    branches:
+      - main
+      - master
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bughunter-academy-pages
+  cancel-in-progress: true
 
 jobs:
   build:
+    name: Extract, validate and package game
     runs-on: ubuntu-latest
-
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     steps:
-      - name: Checkout Source Code
-        uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v6
 
-      - name: Unzip dan Intip Isi File
+      - name: Locate project or automatically extract ZIP
+        id: locate
+        shell: bash
         run: |
-          if [ ! -f diary-layar-android.zip ]; then
-            echo "ERROR: diary-layar-android.zip tidak ada di root repo. Upload dulu zip-nya ke sini."
-            ls -la
-            exit 1
-          fi
+          set -euo pipefail
 
-          unzip -o -q diary-layar-android.zip -d proyek_kamu
+          is_game_root() {
+            local dir="$1"
+            [[ -f "$dir/index.html" && \
+               -f "$dir/README.md" && \
+               -f "$dir/tools/validate_project.py" && \
+               -f "$dir/assets/office-scene.webp" && \
+               -f "$dir/assets/office-scene.png" ]]
+          }
 
-          echo "=========================================="
-          echo "BERIKUT ADALAH ISI UTAMA FILE ZIP KAMU:"
-          echo "=========================================="
-          ls -la proyek_kamu
-          echo "=========================================="
+          find_valid_project() {
+            local base="$1" index_file candidate
+            while IFS= read -r -d '' index_file; do
+              candidate="${index_file%/index.html}"
+              if is_game_root "$candidate"; then
+                printf '%s\n' "$candidate"
+                return 0
+              fi
+            done < <(find "$base" -maxdepth 8 -type f -name index.html \
+                      ! -path '*/.git/*' ! -path '*/node_modules/*' \
+                      ! -path '*/dist/*' ! -path '*/release/*' -print0 | sort -z)
+            return 1
+          }
 
-          SETTINGS=$(find proyek_kamu -maxdepth 3 -name 'settings.gradle*' | head -n 1)
-          if [ -z "$SETTINGS" ]; then
-            echo "ERROR: settings.gradle(.kts) tidak ketemu. Ini bukan proyek Android."
-            exit 1
-          fi
-          PROJECT_DIR=$(dirname "$SETTINGS")
-          echo "Folder proyek: $PROJECT_DIR"
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          java-version: '17'
-          distribution: 'temurin'
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
-
-      - name: Build APK Debug
-        run: |
-          cd "$PROJECT_DIR"
-          if [ -f gradlew ]; then
-            chmod +x gradlew
-            ./gradlew assembleDebug --stacktrace
+          project_dir=""
+          if is_game_root "."; then
+            project_dir="$(pwd)"
+            echo "Project found in repository root."
           else
-            gradle assembleDebug --stacktrace
+            project_dir="$(find_valid_project . || true)"
+            if [[ -n "$project_dir" ]]; then
+              echo "Project found in repository subfolder: $project_dir"
+            fi
           fi
 
-      - name: Upload APK Result
+          if [[ -z "$project_dir" ]]; then
+            mapfile -t archives < <(
+              find . -maxdepth 5 -type f -iname '*.zip' \
+                ! -path './.git/*' ! -path './dist/*' ! -path './release/*' \
+                ! -iname '*release*.zip' \
+                -printf '%p\n' | sort -Vr
+            )
+
+            if [[ ${#archives[@]} -eq 0 ]]; then
+              echo "::error title=Project archive not found::Upload the BugHunter Academy project ZIP to the repository root, or extract it into a folder."
+              find . -maxdepth 4 -type f ! -path './.git/*' | sort | head -120 >&2
+              exit 1
+            fi
+
+            mkdir -p "$RUNNER_TEMP/bha-archives"
+            for archive in "${archives[@]}"; do
+              archive_name="$(basename "$archive" .zip)"
+              safe_name="$(printf '%s' "$archive_name" | tr -cs '[:alnum:]_.-' '_')"
+              extract_dir="$RUNNER_TEMP/bha-archives/$safe_name"
+              rm -rf "$extract_dir"
+              mkdir -p "$extract_dir"
+              echo "Checking archive: $archive"
+
+              python3 - "$archive" "$extract_dir" <<'PY'
+          import pathlib, stat, sys, zipfile
+          archive = pathlib.Path(sys.argv[1])
+          destination = pathlib.Path(sys.argv[2]).resolve()
+          total = 0
+          max_total = 600 * 1024 * 1024
+          max_file = 300 * 1024 * 1024
+          with zipfile.ZipFile(archive) as zf:
+              bad = zf.testzip()
+              if bad:
+                  raise SystemExit(f"ZIP rusak pada entry: {bad}")
+              for item in zf.infolist():
+                  name = item.filename.replace("\\", "/")
+                  rel = pathlib.PurePosixPath(name)
+                  if rel.is_absolute() or ".." in rel.parts:
+                      raise SystemExit(f"Path tidak aman di ZIP: {item.filename}")
+                  mode = (item.external_attr >> 16) & 0o170000
+                  if mode == stat.S_IFLNK:
+                      raise SystemExit(f"Symlink tidak diizinkan di ZIP: {item.filename}")
+                  if item.file_size > max_file:
+                      raise SystemExit(f"File ZIP terlalu besar: {item.filename}")
+                  total += item.file_size
+                  if total > max_total:
+                      raise SystemExit("Ukuran ekstraksi ZIP melewati batas 600 MB")
+                  target = (destination / pathlib.Path(*rel.parts)).resolve()
+                  if target != destination and destination not in target.parents:
+                      raise SystemExit(f"Path keluar dari folder ekstraksi: {item.filename}")
+                  if item.is_dir():
+                      target.mkdir(parents=True, exist_ok=True)
+                  else:
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      with zf.open(item) as src, target.open("wb") as dst:
+                          while True:
+                              chunk = src.read(1024 * 1024)
+                              if not chunk:
+                                  break
+                              dst.write(chunk)
+          print(f"Safe extraction complete: {archive.name} ({total:,} uncompressed bytes)")
+          PY
+
+              project_dir="$(find_valid_project "$extract_dir" || true)"
+              if [[ -n "$project_dir" ]]; then
+                echo "Valid BugHunter project extracted from: $archive"
+                break
+              fi
+            done
+          fi
+
+          if [[ -z "$project_dir" ]] || ! is_game_root "$project_dir"; then
+            echo "::error title=Invalid project layout::No ZIP or folder contains the required BugHunter Academy files and local assets."
+            echo "Required: index.html, README.md, tools/validate_project.py, assets/office-scene.webp and assets/office-scene.png" >&2
+            find . -maxdepth 5 -type f ! -path './.git/*' | sort | head -150 >&2
+            exit 1
+          fi
+
+          project_dir="$(realpath "$project_dir")"
+          echo "project_dir=$project_dir" >> "$GITHUB_OUTPUT"
+          echo "PROJECT ROOT READY: $project_dir"
+
+      - name: Validate project files, local assets and JavaScript
+        env:
+          PROJECT_DIR: ${{ steps.locate.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 "$PROJECT_DIR/tools/validate_project.py" --project-dir "$PROJECT_DIR"
+
+      - name: Prepare Pages site and downloadable release ZIP
+        env:
+          PROJECT_DIR: ${{ steps.locate.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf dist release BugHunter_Academy_Release.zip
+          mkdir -p dist release
+
+          cp "$PROJECT_DIR/index.html" dist/index.html
+          cp -R "$PROJECT_DIR/assets" dist/assets
+          touch dist/.nojekyll
+
+          cp "$PROJECT_DIR/index.html" release/index.html
+          cp -R "$PROJECT_DIR/assets" release/assets
+          cp "$PROJECT_DIR/README.md" release/README.md
+          cp -R "$PROJECT_DIR/tools" release/tools
+          for optional in run-local.bat run-local.sh preview.png .gitignore; do
+            if [[ -f "$PROJECT_DIR/$optional" ]]; then cp "$PROJECT_DIR/$optional" release/; fi
+          done
+          touch release/.nojekyll
+
+          cat > dist/BUILD-INFO.txt <<EOF
+          BugHunter Academy
+          Build number: $GITHUB_RUN_NUMBER
+          Commit: $GITHUB_SHA
+          Source mode: repository folder or safe ZIP extraction
+          Training mode: fictional .test targets only; public network blocked
+          Pages deployment: checked in the separate deploy job
+          EOF
+
+          (cd release && zip -qr "$GITHUB_WORKSPACE/BugHunter_Academy_Release.zip" .)
+          test -s dist/index.html
+          test -s dist/assets/office-scene.webp
+          test -s dist/assets/office-scene.png
+          test -s BugHunter_Academy_Release.zip
+          unzip -tq BugHunter_Academy_Release.zip
+          echo "Static site and portable ZIP are ready."
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: dist
+
+      - name: Upload downloadable release ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: DiaryLayar-Debug-APK
-          path: "proyek_kamu/**/build/outputs/apk/debug/app-debug.apk"
+          name: BugHunter-Academy-Release
+          path: BugHunter_Academy_Release.zip
           if-no-files-found: error
-          
+          retention-days: 30
+
+  deploy:
+    name: Check Pages and deploy when enabled
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    needs: build
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    steps:
+      - name: Check whether GitHub Pages is enabled
+        id: pages-check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          visibility="$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.visibility' 2>/dev/null || echo unknown)"
+          if gh api "repos/${GITHUB_REPOSITORY}/pages" >/dev/null 2>"$RUNNER_TEMP/pages-api-error.txt"; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "GitHub Pages site is available. Continuing deployment."
+            {
+              echo "### GitHub Pages preflight"
+              echo "- Repository visibility: $visibility"
+              echo "- Pages site: found"
+              echo "- Deployment: proceeding"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            api_error="$(cat "$RUNNER_TEMP/pages-api-error.txt" || true)"
+            {
+              echo "### Build succeeded — Pages deployment skipped"
+              echo
+              echo "The project was extracted, validated, and packaged. GitHub Pages is not yet available for this repository, so deployment was safely skipped before configure-pages."
+              echo
+              echo "- Repository: $GITHUB_REPOSITORY"
+              echo "- Visibility: $visibility"
+              api_error_one_line="$(printf '%s' "$api_error" | tr '\n' ' ' | head -c 300)"
+              echo "- Pages API response: ${api_error_one_line:-unavailable}"
+              echo
+              echo "#### One-time repository setup"
+              echo "1. Open [Repository Settings → Pages](https://github.com/$GITHUB_REPOSITORY/settings/pages)."
+              echo "2. Under **Build and deployment → Source**, select **GitHub Actions** and save."
+              if [[ "$visibility" == "private" ]]; then
+                echo "3. This repository is private. GitHub Free supports Pages for public repositories only; private-repository Pages requires GitHub Pro, Team, or Enterprise. Check your plan before changing visibility."
+                echo "4. Do not make the repository public until you have checked every file for passwords, API keys, personal data, and other private information. Pages content is publicly accessible by default."
+              else
+                echo "3. Re-run this workflow after saving the Pages setting."
+              fi
+              echo
+              echo "The downloadable BugHunter-Academy-Release ZIP artifact is still available from this successful build."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning title=GitHub Pages not enabled::Build and release ZIP succeeded; deployment skipped. Open repository Settings → Pages and select GitHub Actions."
+            echo "Pages API error: $api_error"
+          fi
+
+      - name: Configure Pages metadata
+        if: steps.pages-check.outputs.ready == 'true'
+        uses: actions/configure-pages@v5
+
+      - name: Deploy Pages artifact
+        if: steps.pages-check.outputs.ready == 'true'
+        id: deployment
+        uses: actions/deploy-pages@v4
